@@ -1,9 +1,13 @@
 import argparse
+import asyncio
+import os
 from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
 from unittest.mock import Mock, patch, mock_open
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 from requests.exceptions import HTTPError
 
 from app.frontend_management import (
@@ -533,3 +537,76 @@ def test_serves_bundled_only_for_the_package_frontend():
         assert FrontendManager.serves_bundled(f"{FrontendManager.CUSTOM_FRONTENDS_ROOT}/Comfy-Org_ComfyUI_frontend/1.59.0") is False
     with patch.object(FrontendManager, "_package_frontend_path", side_effect=SyntaxError("broken install")):
         assert FrontendManager.serves_bundled("/site/static") is False
+def test_default_frontend_path_resolves_install_symlinks(tmp_path):
+    """Package managers that symlink the install site (uv's symlink link mode
+    points site-packages entries at a cache that may live on another drive)
+    left the static route rooted behind a symlink, and aiohttp's web.static
+    refuses to follow symlinks inside the served tree by design — so every
+    static asset 404'd (issue #17190)."""
+    real_static = tmp_path / "cache" / "static"
+    real_static.mkdir(parents=True)
+    site = tmp_path / "site-packages" / "comfyui_frontend_package"
+    site.parent.mkdir(parents=True)
+    try:
+        os.symlink(real_static.parent, site)
+    except OSError:
+        pytest.skip("creating symlinks requires privileges on this platform")
+
+    with patch("importlib.resources.files", return_value=site):
+        path = FrontendManager.default_frontend_path()
+
+    assert path == os.path.realpath(str(real_static))
+
+
+def test_symlinked_static_files_are_served(tmp_path):
+    """The uv symlink layout links individual FILES, not only directories
+    (uv 0.9.0's linker creates per-file symlinks), and aiohttp resolves every
+    requested asset: the per-route follow_symlinks=True is what lets a
+    symlinked asset load while a '../' escape is still refused (issue #17190).
+    """
+    cache = tmp_path / "cache"
+    real_static = cache / "static"
+    (real_static / "assets").mkdir(parents=True)
+    (cache / "secret.txt").write_text("outside")
+    (tmp_path / "site-packages" / "secret.txt").parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "site-packages" / "secret.txt").write_text("outside")
+    (real_static / "index.html").write_text("<html>real index</html>")
+    (real_static / "assets" / "app.js").write_text("console.log(1)")
+
+    # the served tree: real directory, one symlinked file pointing outside it
+    served = tmp_path / "site-packages" / "comfyui_frontend_package" / "static"
+    served.mkdir(parents=True)
+    (served / "index.html").write_text("<html>linked copy</html>")
+    (served / "assets").mkdir()
+    (served / "assets" / "app.js").write_text((real_static / "assets" / "app.js").read_text())
+    try:
+        os.symlink(cache / "secret.txt", served / "assets" / "leak.txt")
+    except OSError:
+        pytest.skip("creating symlinks requires privileges on this platform")
+
+    app = web.Application()
+    app.router.add_routes([web.static("/", str(served), follow_symlinks=True)])
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            ok = await client.get("/index.html")
+            assert ok.status == 200
+            assert "linked copy" in await ok.text()
+            inside = await client.get("/assets/app.js")
+            assert inside.status == 200
+            # the in-tree link to an installed file is served...
+            leak = await client.get("/assets/leak.txt")
+            assert leak.status == 200
+            assert (await leak.text()) == "outside"
+            # ...while a URI that walks out of the route is still refused.
+            # The sentinel at served.parent makes the refusal meaningful: an
+            # escaped read would find a file and answer 200.
+            escape = await client.get("/../secret.txt")
+            assert escape.status == 404
+            assert (await escape.text()) != "outside"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
